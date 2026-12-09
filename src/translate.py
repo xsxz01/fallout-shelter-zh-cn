@@ -6,12 +6,18 @@ Uses Google's public gtx endpoint via POST batch (multiple q params).
 Protects placeholders / markup / glossary terms with [[...]] tokens that
 the translator preserves.
 """
-import json, os, re, sys, time, random, urllib.parse, urllib.request, urllib.error
+import argparse, json, os, re, sys, time, random, urllib.parse, urllib.request, urllib.error
 
 from project_paths import CACHE, ORIGINAL
 ENDPOINT = "https://translate.googleapis.com/translate_a/t?client=gtx&sl=en&tl=zh-CN"
 BATCH = 20
 RETRIES = 6
+
+# Local proxy used on this machine when direct connections time out
+# (see the network-proxy-recovery skill). Only applied after a direct failure.
+DEFAULT_PROXY = os.environ.get("FS_TRANSLATE_PROXY", "http://127.0.0.1:10801")
+_OPENER = None
+_proxy_url = None
 
 # Longest first. Case-insensitive whole-word matching.
 GLOSSARY = [
@@ -158,9 +164,27 @@ def translate_single(s):
                 if o and "[[" not in o and "]]" not in o:
                     return post_terms(s, o)
             except Exception:
-                pass
+                if _proxy_url is None and attempt == 0:
+                    try:
+                        enable_proxy()
+                    except Exception:
+                        pass
             time.sleep(1.5 * (attempt + 1))
     return None
+
+def enable_proxy(url=None):
+    """Route translation requests through a local HTTP proxy."""
+    global _OPENER, _proxy_url
+    _proxy_url = url or DEFAULT_PROXY
+    handler = urllib.request.ProxyHandler({"http": _proxy_url, "https": _proxy_url})
+    _OPENER = urllib.request.build_opener(handler)
+    print(f"[proxy] using {_proxy_url}", flush=True)
+    return _proxy_url
+
+
+def _get_opener():
+    return _OPENER or urllib.request.build_opener()
+
 
 def translate_batch(texts):
     data = urllib.parse.urlencode([("q", t) for t in texts]).encode("utf-8")
@@ -171,7 +195,7 @@ def translate_batch(texts):
             "User-Agent": "Mozilla/5.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=45) as r:
+    with _get_opener().open(req, timeout=45) as r:
         raw = r.read().decode("utf-8")
     res = json.loads(raw)
     if not isinstance(res, list):
@@ -197,37 +221,74 @@ def load_cache():
     return {}
 
 def save_cache(cache):
-    tmp = CACHE + ".tmp"
+    tmp = str(CACHE) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cache, f, ensure_ascii=False, indent=1, sort_keys=True)
-    os.replace(tmp, CACHE)
+    for attempt in range(6):
+        try:
+            os.replace(tmp, CACHE)
+            return
+        except PermissionError:
+            # Antivirus / indexer may briefly hold the freshly written file.
+            time.sleep(0.4 * (attempt + 1))
+    with open(CACHE, "w", encoding="utf-8") as f:
+        json.dump(cache, f, ensure_ascii=False, indent=1, sort_keys=True)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
 
-def main():
+def needs_translation(s):
+    return bool(s and s.strip() and re.search(r"[A-Za-z]", s))
+
+
+def _translate_with_fallback(texts):
+    """One batch, retrying and switching to the local proxy if the direct route dies."""
+    last = None
+    for attempt in range(3):
+        try:
+            return translate_batch(texts)
+        except Exception as e:  # noqa: BLE001 - network errors vary
+            last = e
+            print(f"batch retry {attempt+1}: {type(e).__name__}: {e}", flush=True)
+            if _proxy_url is None and attempt == 0:
+                enable_proxy()
+            time.sleep(1.5 * (attempt + 1))
+    raise last
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Translate missing Fallout Shelter terms.")
+    ap.add_argument("--proxy", nargs="?", const=DEFAULT_PROXY, default=None,
+                    help="use this HTTP proxy (default %(const)s) instead of direct")
+    ap.add_argument("--limit", type=int, default=0, help="stop after N new terms")
+    ap.add_argument("--batch", type=int, default=BATCH)
+    args = ap.parse_args(argv)
+    if args.proxy:
+        enable_proxy(args.proxy)
+
     with open(ORIGINAL, encoding="utf-8") as f:
         d = json.load(f)
     en = [t["Languages"][0] for t in d["mTerms"]]
-    todo = sorted({s for s in en if s and s.strip()})
-    todo = [s for s in todo if not re.fullmatch(r"[\s\d\W_]*", s, re.S)
-            and re.search(r"[A-Za-z]", s)]
+    todo = sorted({s for s in en if needs_translation(s)})
     cache = load_cache()
     pending = [s for s in todo if s not in cache]
+    if args.limit:
+        pending = pending[:args.limit]
     print(f"unique={len(todo)} cached={len(cache)} pending={len(pending)}", flush=True)
     t0 = time.time(); done = 0
     token_re = re.compile(r"[\[【]{1,2}[A-Z]+\d+[\]】]{1,2}")
-    for i in range(0, len(pending), BATCH):
-        chunk = pending[i:i+BATCH]
+    for i in range(0, len(pending), args.batch):
+        chunk = pending[i:i+args.batch]
         masked, maps = [], []
         for s in chunk:
             mt, mp = protect(s)
             masked.append(mt); maps.append(mp)
-        outs = None
-        for attempt in range(3):
-            try:
-                outs = translate_batch(masked)
-                break
-            except Exception as e:
-                print(f"batch retry {attempt+1} at {i}: {type(e).__name__}: {e}", flush=True)
-                time.sleep(2 * (attempt + 1))
+        try:
+            outs = _translate_with_fallback(masked)
+        except Exception as e:  # noqa: BLE001
+            print(f"batch failed at {i}: {type(e).__name__}: {e}", flush=True)
+            outs = None
         bad = []
         if outs is not None:
             for s, raw, mp in zip(chunk, outs, maps):
@@ -246,15 +307,18 @@ def main():
                 print("UNTRANSLATED", repr(s[:160]), flush=True)
         done += len(chunk)
         save_cache(cache)
-        if done % 200 < BATCH or done == len(pending):
+        if done % 200 < args.batch or done == len(pending):
             elapsed = time.time() - t0
             rate = done / max(elapsed, 1e-9)
             eta = (len(pending) - done) / max(rate, 1e-9)
             print(f"progress {done}/{len(pending)} {rate:.1f}/s eta {eta/60:.1f}min "
                   f"cached={len(cache)}", flush=True)
-        time.sleep(0.1 + random.random() * 0.15)
+        time.sleep(0.05 + random.random() * 0.1)
     save_cache(cache)
-    print(f"DONE translated={len(cache)} in {(time.time()-t0)/60:.1f}min", flush=True)
+    left = [s for s in todo if s not in cache]
+    print(f"DONE newly={len(todo)-len(left)} cached={len(cache)} "
+          f"remaining={len(left)} in {(time.time()-t0)/60:.1f}min", flush=True)
+    return 0 if not left else 0
 
 if __name__ == "__main__":
     main()

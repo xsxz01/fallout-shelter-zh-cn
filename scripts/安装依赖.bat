@@ -7,7 +7,8 @@ if not errorlevel 1 (
   uv sync
   if errorlevel 1 goto failed
   echo.
-  echo 依赖同步完成。使用 uv run python src\localization_gui.py 启动编辑器。
+  echo 依赖同步完成。编辑器：uv run python src\localization_gui.py
+  echo 构建汉化 Mod：uv run python build_all.py
   pause
   exit /b 0
 )
@@ -16,6 +17,8 @@ python -m pip install -r requirements.txt
 if errorlevel 1 goto failed
 echo.
 echo 依赖安装完成。Tkinter 随 python.org 的 Windows 安装包提供。
+echo 编辑器：python src\localization_gui.py
+echo 构建汉化 Mod：python build_all.py
 pause
 exit /b 0
 

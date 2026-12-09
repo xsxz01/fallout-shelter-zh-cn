@@ -4,3 +4,6 @@ UnityPy==1.25.3
 fonttools==4.63.0
 Pillow==12.3.0
 lz4==4.4.5
+
+# 构建 FalloutShelter_Mod_Manager.exe 时另外安装（见 README）：
+# pyinstaller==6.22.3

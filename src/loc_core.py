@@ -2,7 +2,8 @@
 """Shared data layer for the Fallout Shelter zh-CN editor and exporters."""
 import csv, json, os, re
 
-from project_paths import CACHE, LIST_CSV, ORIGINAL, OVERRIDES
+from project_paths import (CACHE, LIST_CSV, MOD_VERSION, ORIGINAL, OVERRIDES,
+                           VERSION_FILE)
 
 SHORT_MAP = {
     "LVL": "等级", "SEC": "秒", "MIN": "分钟", "HRS": "小时", "HR": "小时",
@@ -20,6 +21,12 @@ SHORT_MAP = {
     "BACK": "返回", "FLEE": "撤退", "HOLD": "按住", "KEEP": "保留",
     "SHOP": "商店", "CANCEL": "取消", "ACCEPT": "接受", "ATTENTION": "注意",
     "COMPLETED": "已完成", "COMPLETE": "完成", "FINISH": "完成",
+    # 2.8.0 UI additions
+    "OUTFIT": "服装", "OUTFITS": "服装", "ITEM": "物品", "ITEMS": "物品",
+    "WEAPON": "武器", "WEAPONS": "武器", "ELIMINATION": "淘汰",
+    "DRAW": "抽牌", "ROLL": "掷骰", "ALPH.": "A-Z",
+    "EMERGENCY": "紧急", "ATTACK": "攻击", "HEALTH": "生命值",
+    "RAD DAMAGE": "辐射伤害", "DEFAULT": "默认",
 }
 
 
@@ -29,7 +36,9 @@ def polish(zh):
               .replace("监工", "监督者").replace("刺激包", "治疗针")
               .replace("RadAways", "消辐宁").replace("StimPacks", "治疗针")
               .replace("StimPack", "治疗针").replace("RadAway", "消辐宁")
-              .replace("盔甲", "护甲").replace("Junk", "废料"))
+              .replace("盔甲", "护甲").replace("Junk", "废料")
+              # SimHei has no glyphs for these; keep text renderable.
+              .replace("•", "·").replace("♪", "~").replace("™", ""))
 
 
 def load_json(path, default=None):
@@ -50,6 +59,20 @@ def load_terms():
     """Returns (terms, cache, overrides). terms: list of original TermData dicts."""
     data = load_json(ORIGINAL, {})
     return data.get("mTerms", []), load_json(CACHE, {}), load_json(OVERRIDES, {})
+
+
+def load_languages():
+    """Language slot metadata from the extracted 2.8.0 source."""
+    data = load_json(ORIGINAL, {})
+    return data.get("mLanguages", [])
+
+
+def version():
+    try:
+        with open(VERSION_FILE, encoding="utf-8") as f:
+            return f.read().strip() or MOD_VERSION
+    except OSError:
+        return MOD_VERSION
 
 
 def effective(en, key, cache, overrides):

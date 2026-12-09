@@ -1,14 +1,30 @@
-GameBackup_2.7.0_original/
+# 本地游戏备份 / 手工汉化目录
+GameBackup_*/
 汉化补丁/
+
+# 构建产物
 build/
 dist/
+dist/*.exe
+dist/*.zip
+.build/
+
+# Python
 __pycache__/
 *.pyc
 .venv/
 *.egg-info/
 *.log
+src/__pycache__/
+tools/__pycache__/
+mod_manager/__pycache__/
+installer/__pycache__/
+
+# 并行协作计划与临时验证脚本
+.plan/
+
+# 截图：默认忽略，但保留文档用截图
 *.png
+!docs/assets/*.png
 resources/fonts/*
 resources/source_ui.png
-src/installer/fs_installer/target/
-src/installer/fs_installer/selftest.txt

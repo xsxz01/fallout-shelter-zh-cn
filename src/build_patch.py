@@ -1,187 +1,246 @@
 #!/usr/bin/env python3
-"""Build the Chinese localization bundle for Fallout Shelter 2.7.0.
+"""Build the Simplified Chinese bundle for Fallout Shelter 2.8.0.
 
-Reads the original game bundle, applies translations from translations_cache.json,
-replaces the seven embedded fonts with a CJK-capable subset, and writes a new
-data.unity3d.
+Pipeline
+--------
+1. :func:`project_paths.prepare_build_source` guarantees ``data.unity3d.en.bak``
+   holds the pristine English 2.8.0 bundle (refreshed from the live file when
+   that file is still English; never read translations out of a patched file).
+2. Locate the I2 LanguageSource and FontManager MonoBehaviour dynamically
+   (top-level ``mTerms`` / ``m_fontsLists`` fields) instead of hard-coded ids.
+3. Write translations: overrides > SHORT_MAP > translations_cache > English.
+4. Replace every Font asset with ``resources/fonts/simhei_fixed.ttf`` and clear
+   FontManager ``m_customFonts`` so UILabel uses the dynamic font.
+5. Stream the bundle to ``build/patch_data.unity3d``, copy it to
+   ``dist/gamefiles/data.unity3d`` and write ``dist/manifest.json``.
 """
-import json, os, re, sys, time
-import UnityPy
-from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
-from UnityPy.helpers.TypeTreeHelper import read_value, write_typetree, TypeTreeConfig
-from UnityPy.streams import EndianBinaryWriter
+from __future__ import annotations
 
-from project_paths import BUILD, BUILD_REPORT, CACHE, FONT_FIXED, GAME_BACKUP, OVERRIDES
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import sys
+import time
+from datetime import datetime
+
+import project_paths as P
+import unity_loc
 from bundle_writer import save_bundle
 
-GAMEDIR = str(GAME_BACKUP.parent.parent)
-SRC = str(GAME_BACKUP)
-OUT = str(BUILD / "patch_data.unity3d")
-FONT = str(FONT_FIXED)
-REPORT = str(BUILD_REPORT)
-
-SHORT_MAP = {
-    "LVL": "等级", "SEC": "秒", "MIN": "分钟", "HRS": "小时", "HR": "小时",
-    "RANK": "排名", "RUSH": "加速", "OFF": "关", "ON": "开", "SAVE": "保存",
-    "NONE": "无", "TIPS": "提示", "QUIT": "退出", "DIFF": "难度", "PC": "PC",
-    "ALL": "全部", "COST": "消耗", "SORT": "排序", "STATUS": "状态",
-    "CLAIM": "领取", "BUY": "购买", "SELL": "出售", "JOB": "工作",
-    "TEAM": "队伍", "TIME": "时间", "DATE": "日期", "NAME": "名称",
-    "QTY": "数量", "RARE": "稀有", "MAX": "最大", "MEGA": "超级",
-    "XP": "XP", "HP": "生命", "DEAD": "死亡", "DONE": "完成",
-    "OPEN": "打开", "HELP": "帮助", "HERE": "此处", "SEND": "发送",
-    "SKIP": "跳过", "SPIN": "旋转", "CLUB": "俱乐部", "BAR": "酒吧",
-    "GYM": "健身房", "FOOD": "食物", "PET": "宠物", "PETS": "宠物",
-    "JUNK": "废料", "CAPS": "瓶盖", "YES": "是", "NO": "否", "OK": "确定",
-    "BACK": "返回", "FLEE": "撤退", "HOLD": "按住", "KEEP": "保留",
-    "SHOP": "商店", "CANCEL": "取消", "ACCEPT": "接受", "ATTENTION": "注意",
-    "COMPLETED": "已完成", "COMPLETE": "完成", "FINISH": "完成",
-}
 LANG_NAME = "English"
 LANG_CODE = "En-Us"
 
-def load_language(env):
-    x = env.file.files["resources.assets"]
-    o = x.objects[20953]
-    node = o.generate_monobehaviour_node()
+AUDIT_TERM_RE = re.compile(r"\[\[|\]\]|[\[【]{1,2}[A-Z]+\d+[\]】]{1,2}")
 
-    def fix(n):
-        # Unity aligns after m_Enabled; the generated tree omits that flag.
-        if n.m_Type == "UInt8" and n.m_Name == "m_Enabled":
-            n.m_MetaFlag = 0x4000
-        # The generator labels List<T>/string[] nodes by element type; make them vectors.
-        arr = [c for c in n.m_Children if c.m_Type == "Array" and c.m_Name == "Array"]
-        if arr and arr[0].m_Children[1].m_Type != "char":
-            n.m_Type = "vector"
-        for c in n.m_Children:
-            fix(c)
 
-    fix(node)
-    o.reset()
-    d = read_value(node, o.reader, TypeTreeConfig(True, x, False))
-    return x, o, node, d
+def load_json(path, default=None):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
 
-def main():
-    t0 = time.time()
-    with open(CACHE, encoding="utf-8") as f:
-        cache = json.load(f)
-    with open(OVERRIDES, encoding="utf-8") as f:
-        overrides = json.load(f)
-    with open(FONT, "rb") as f:
-        font_data = f.read()
-    if not font_data.startswith(b"\x00\x01\x00\x00"):
-        raise SystemExit("cn_font.ttf is not a TrueType file")
 
-    gen = TypeTreeGenerator("6000.0.58f2")
-    gen.load_local_game(GAMEDIR)
-    env = UnityPy.load(SRC)
-    env.typetree_generator = gen
+def load_short_map():
+    try:
+        from loc_core import SHORT_MAP
+        return SHORT_MAP
+    except Exception:
+        return {}
 
-    x, o, node, d = load_language(env)
-    terms = d["mTerms"]
-    missing, changed, used_overrides = [], 0, set()
 
-    def polish(zh):
-        return (zh.replace("传奇", "传说")
-                  .replace("......", "……")
-                  .replace("食尸鬼", "尸鬼")
-                  .replace("死亡爪", "死爪")
-                  .replace("监工", "监督者")
-                  .replace("刺激包", "治疗针")
-                  .replace("RadAways", "消辐宁")
-                  .replace("StimPacks", "治疗针")
-                  .replace("StimPack", "治疗针")
-                  .replace("RadAway", "消辐宁")
-                  .replace("盔甲", "护甲")
-                  .replace("Junk", "废料"))
+def polish(zh):
+    """Terminology fixes applied to machine translations."""
+    return (zh.replace("传奇", "传说")
+              .replace("......", "……")
+              .replace("食尸鬼", "尸鬼")
+              .replace("死亡爪", "死爪")
+              .replace("监工", "监督者")
+              .replace("刺激包", "治疗针")
+              .replace("RadAways", "消辐宁")
+              .replace("StimPacks", "治疗针")
+              .replace("StimPack", "治疗针")
+              .replace("RadAway", "消辐宁")
+              .replace("盔甲", "护甲")
+              .replace("Junk", "废料")
+              # SimHei has no glyphs for these.
+              .replace("•", "·")
+              .replace("♪", "~")
+              .replace("™", ""))
 
-    for t in terms:
-        src = t["Languages"][0]
-        key = t["Term"]
-        if key in overrides:
-            t["Languages"][0] = overrides[key]
-            t["Flags"][0] = 0
-            used_overrides.add(key)
-            changed += 1
-            continue
-        zh = SHORT_MAP.get(src.strip().upper()) or cache.get(src)
-        if zh:
-            t["Languages"][0] = polish(zh)
-            t["Flags"][0] = 0
-            changed += 1
-        elif src and src.strip() and re.search(r"[A-Za-z]", src):
-            missing.append(src)
 
-    # Keep the original language name/code. The slot's text is Chinese, and
-    # this guarantees LocalizationManager/FontManager resolve language index 0.
-    d["mLanguages"][0]["Name"] = LANG_NAME
-    d["mLanguages"][0]["Code"] = LANG_CODE
+def sha256_file(path, chunk_size=1 << 20):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
-    w = EndianBinaryWriter(endian="<")
-    write_typetree(d, node, w, x)
-    o.set_raw_data(w.bytes)
 
+def translate_term(key, en, cache, overrides, short_map):
+    """Return (text, source_label) for one term; ``source_label`` feeds the report."""
+    if key in overrides:
+        return overrides[key], "override"
+    short = short_map.get(en.strip().upper())
+    if short:
+        return short, "short_map"
+    zh = cache.get(en)
+    if zh:
+        return polish(zh), "cache"
+    if not en.strip():
+        return en, "empty"
+    if not re.search(r"[A-Za-z]", en):
+        return en, "non_english"
+    return en, "fallback_en"
+
+
+def replace_fonts(env, font_data):
     fonts = []
-    for obj in env.objects:
-        if obj.type.name != "Font":
-            continue
+    for obj in unity_loc.find_fonts(env):
         fo = obj.read()
+        if not getattr(fo, "m_FontData", None):
+            continue
         fo.m_FontData = list(font_data)
         fo.m_FontNames = ["SimHei"]
         fo.m_Ascent = 13.75
         fo.m_Descent = -2.25
         fo.m_LineSpacing = 20.0
         obj.save_typetree(fo)
-        fonts.append(fo.m_Name)
+        fonts.append({"path_id": obj.path_id, "name": fo.m_Name,
+                      "bytes": len(font_data)})
+    return fonts
 
-    # FontManager's per-language custom fonts are ASCII-only bitmap atlases.
-    # Clearing them makes UILabel use the dynamic Font assets above.
-    def read_mono(asset_file, path_id):
-        ob = asset_file.objects[path_id]
-        nd = ob.generate_monobehaviour_node()
 
-        def fix(n):
-            if n.m_Type == "UInt8" and n.m_Name == "m_Enabled":
-                n.m_MetaFlag = 0x4000
-            arr = [c for c in n.m_Children
-                   if c.m_Type == "Array" and c.m_Name == "Array"]
-            if arr and arr[0].m_Children[1].m_Type != "char":
-                n.m_Type = "vector"
-            for c in n.m_Children:
-                fix(c)
-
-        fix(nd)
-        ob.reset()
-        return read_value(nd, ob.reader, TypeTreeConfig(True, asset_file, False)), nd, ob
-
-    for path_id in (20963, 20964):
-        fm, nd, ob = read_mono(x, path_id)
-        for fl in fm["m_fontsLists"]:
+def clear_custom_fonts(asset):
+    cleared = []
+    for obj in unity_loc.find_font_managers(asset):
+        data, node = unity_loc.read_monobehaviour(obj, asset)
+        lists = data.get("m_fontsLists") or []
+        for fl in lists:
             fl["m_customFonts"] = []
-        w = EndianBinaryWriter(endian="<")
-        write_typetree(fm, nd, w, x)
-        ob.set_raw_data(w.bytes)
+        unity_loc.write_monobehaviour(obj, data, node, asset)
+        cleared.append({"path_id": obj.path_id, "language_slots": len(lists)})
+    return cleared
 
-    save_bundle(env.file, OUT)
+
+def build(args):
+    t0 = time.time()
+    P.prepare_build_source(force_refresh=args.refresh)
+
+    cache = load_json(P.CACHE, {})
+    overrides = load_json(P.OVERRIDES, {})
+    short_map = load_short_map()
+
+    if not P.FONT_FIXED.exists():
+        raise SystemExit(f"font not found: {P.FONT_FIXED}\nrun: python src/make_font.py")
+    font_data = P.FONT_FIXED.read_bytes()
+    if not font_data.startswith(b"\x00\x01\x00\x00"):
+        raise SystemExit(f"{P.FONT_FIXED} is not a TrueType file")
+
+    print(f"[build] source : {P.GAME_BACKUP} ({P.GAME_BACKUP.stat().st_size} bytes)")
+    env = unity_loc.load_env(P.GAME_BACKUP, P.GAME_DIR)
+    asset, lang_obj, node, data_local = unity_loc.load_language(env)
+    terms = data_local["mTerms"]
+    print(f"[build] language source path_id={lang_obj.path_id}, terms={len(terms)}")
+
+    counts = {}
+    used_overrides = set()
+    missing = []
+    for term in terms:
+        en = term["Languages"][0]
+        key = term["Term"]
+        text, src = translate_term(key, en, cache, overrides, short_map)
+        counts[src] = counts.get(src, 0) + 1
+        if src == "override":
+            used_overrides.add(key)
+        elif src == "fallback_en":
+            missing.append({"term": key, "en": en})
+            continue
+        if src not in ("fallback_en",):
+            term["Languages"][0] = text
+            if term.get("Flags"):
+                term["Flags"][0] = 0
+
+    # Keep the slot name/code; only the text column is Chinese.
+    data_local["mLanguages"][0]["Name"] = LANG_NAME
+    data_local["mLanguages"][0]["Code"] = LANG_CODE
+
+    unity_loc.write_monobehaviour(lang_obj, data_local, node, asset)
+    fonts = replace_fonts(env, font_data)
+    font_managers = clear_custom_fonts(asset)
+    print(f"[build] fonts replaced: {[f['path_id'] for f in fonts]}")
+
+    save_bundle(env.file, P.PATCH_DATA)
+    size = P.PATCH_DATA.stat().st_size
+    digest = sha256_file(P.PATCH_DATA)
+
+    # Publish to dist/ without touching the live game install.
+    P.DIST_GAMEFILES.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(P.PATCH_DATA, P.DIST_DATA)
+
+    built_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    manifest = {
+        "name": P.MOD_NAME,
+        "version": P.MOD_VERSION,
+        "game_appid": P.GAME_APPID,
+        "game_version": P.GAME_VERSION,
+        "built_at": built_at,
+        "description": P.MOD_DESCRIPTION,
+        "files": [{
+            "path": "data.unity3d",
+            "size": size,
+            "sha256": digest,
+        }],
+    }
+    P.MANIFEST.parent.mkdir(parents=True, exist_ok=True)
+    with open(P.MANIFEST, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+
     report = {
+        "game_version": P.GAME_VERSION,
+        "mod_version": P.MOD_VERSION,
+        "source": str(P.GAME_BACKUP),
+        "source_bytes": P.GAME_BACKUP.stat().st_size,
+        "language_path_id": lang_obj.path_id,
+        "font_manager_path_ids": [fm["path_id"] for fm in font_managers],
         "terms": len(terms),
-        "changed": changed,
-        "missing": missing,
+        "changed": sum(counts.get(k, 0) for k in ("override", "short_map", "cache")),
+        "by_source": counts,
+        "missing_count": len(missing),
+        "missing": missing[:200],
         "fonts": fonts,
-        "font_data": os.path.basename(FONT),
         "custom_fonts": "cleared",
         "overrides": len(used_overrides),
         "unused_overrides": sorted(set(overrides) - used_overrides),
-        "bundle_bytes": os.path.getsize(OUT),
+        "bundle_bytes": size,
+        "bundle_sha256": digest,
+        "dist_path": str(P.DIST_DATA),
+        "manifest": str(P.MANIFEST),
+        "built_at": built_at,
         "seconds": round(time.time() - t0, 1),
     }
-    with open(REPORT, "w", encoding="utf-8") as f:
+    with open(P.BUILD_REPORT, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=1)
-    print(json.dumps({k: v for k, v in report.items() if k != "missing"},
+
+    print(json.dumps({k: v for k, v in report.items()
+                      if k not in ("missing", "unused_overrides", "fonts")},
                      ensure_ascii=False, indent=1))
-    print("missing translations:", len(missing))
-    for s in missing[:20]:
-        print("  MISS", repr(s[:120]))
+    print(f"[build] missing translations: {len(missing)}")
+    for item in missing[:15]:
+        print("  MISS", item["term"], repr(item["en"][:100]))
+    print(f"[build] done in {report['seconds']}s -> {P.DIST_DATA}")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Build the 2.8.0 zh-CN bundle.")
+    ap.add_argument("--refresh", action="store_true",
+                    help="force-refresh data.unity3d.en.bak from the live file")
+    return build(ap.parse_args(argv))
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

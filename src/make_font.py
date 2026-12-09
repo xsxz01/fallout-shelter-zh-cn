@@ -3,7 +3,7 @@
 import json, os, subprocess, sys
 from fontTools.ttLib import TTFont
 
-from project_paths import CACHE, FONT_CHARS, FONT_FIXED, FONT_STRIPPED, FONTS, ORIGINAL
+from project_paths import BRACE_MAP, CACHE, FONT_CHARS, FONT_FIXED, FONT_STRIPPED, FONTS, ORIGINAL, OVERRIDES
 
 SRC_FONT = r"C:/Windows/Fonts/simhei.ttf"
 OUT_FONT = str(FONT_FIXED)
@@ -19,15 +19,19 @@ for hi in range(0xB0, 0xF8):
             pass
 # Latin-1, basic Cyrillic, punctuation, CJK punctuation, fullwidth forms
 for a, b in [(0x20, 0x7F), (0xA0, 0x100), (0x400, 0x500), (0x2000, 0x2070),
+             (0x2100, 0x2200), (0x2460, 0x2500), (0x25A0, 0x2670),
              (0x3000, 0x3040), (0xFF00, 0xFFF0)]:
     chars |= {chr(c) for c in range(a, b)}
-# Everything used by the current language columns (incl. our translations)
+# Everything used by the 2.8.0 language columns (incl. our translations)
 d = json.load(open(ORIGINAL, encoding="utf-8"))
 for t in d["mTerms"]:
     for s in t["Languages"] + t["Languages_Touch"]:
         chars |= set(s)
-cache = json.load(open(CACHE, encoding="utf-8"))
-for s in cache.values():
+for s in json.load(open(CACHE, encoding="utf-8")).values():
+    chars |= set(s)
+for s in json.load(open(OVERRIDES, encoding="utf-8")).values():
+    chars |= set(s)
+for s in json.load(open(BRACE_MAP, encoding="utf-8")).values():
     chars |= set(s)
 chars = {c for c in chars if c not in "\r\n\t"}
 

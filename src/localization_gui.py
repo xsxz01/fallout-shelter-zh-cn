@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""Fallout Shelter 2.7.0 zh-CN localization editor (Tkinter GUI)."""
-import os, queue, shutil, subprocess, sys, threading, tkinter as tk
+"""Fallout Shelter 2.8.0 zh-CN localization editor (Tkinter GUI)."""
+import queue, shutil, subprocess, sys, threading, tkinter as tk
 from tkinter import messagebox, ttk
 
 import loc_core
-from project_paths import GAME_DATA, PATCH_DATA, PATCH_DIR, SRC, VERSION_FILE
+from project_paths import GAME_DATA, PATCH_DATA, SRC
 FONT = ("Microsoft YaHei UI", 10)
 FONT_SMALL = ("Microsoft YaHei UI", 9)
 FONT_MONO = ("Consolas", 10)
 
 
 def version():
-    try:
-        return open(VERSION_FILE, encoding="utf-8").read().strip() or "1.0.0"
-    except OSError:
-        return "1.0.0"
+    return loc_core.version()
 
 
 class App(tk.Tk):
@@ -170,7 +167,9 @@ class App(tk.Tk):
         self.meta_label.config(text=f"来源：{r['src']}    TermType：{r['term_type']}")
         self.other_text.config(state="normal")
         self.other_text.delete("1.0", "end")
-        names = ["Spanish", "French", "Italian", "German", "Russian"]
+        names = [l.get("Name", "") for l in loc_core.load_languages()[1:]]
+        if not names:
+            names = ["Spanish", "French", "Italian", "German", "Russian"]
         for n, v in zip(names, r["others"]):
             if v:
                 self.other_text.insert("end", f"{n}: {v}\n")
@@ -220,7 +219,6 @@ class App(tk.Tk):
     def export_list(self):
         try:
             n, counts = loc_core.export_csv()
-            shutil.copyfile(loc_core.LIST_CSV, os.path.join(PATCH_DIR, "翻译清单.csv"))
             self.status_var.set(f"已导出 {n} 条：{loc_core.LIST_CSV}")
         except Exception as e:
             messagebox.showerror("导出失败", str(e))
@@ -275,7 +273,7 @@ class App(tk.Tk):
         poll()
 
     def build_patch(self):
-        if not messagebox.askyesno("构建补丁", "将重新构建 data.unity3d 并安装到游戏目录，继续？"):
+        if not messagebox.askyesno("构建补丁", "将重新构建 data.unity3d，完成后复制到游戏目录，继续？"):
             return
         self._run([sys.executable, str(SRC / "build_patch.py")], "构建补丁")
         self.after(500, self._install_after_build)
@@ -290,10 +288,7 @@ class App(tk.Tk):
             return
         try:
             shutil.copyfile(PATCH_DATA, GAME_DATA)
-            os.makedirs(PATCH_DIR, exist_ok=True)
-            shutil.copyfile(PATCH_DATA, os.path.join(PATCH_DIR, "data.unity3d"))
             loc_core.export_csv()
-            shutil.copyfile(loc_core.LIST_CSV, os.path.join(PATCH_DIR, "翻译清单.csv"))
             self.status_var.set("补丁已构建并安装到游戏，清单已更新")
         except Exception as e:
             messagebox.showerror("安装失败", str(e))

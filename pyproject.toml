@@ -1,7 +1,7 @@
 [project]
 name = "fallout-shelter-zh-cn"
-version = "1.2.1"
-description = "Fallout Shelter 2.7.0 Simplified Chinese localization tools"
+version = "2.0.1"
+description = "Fallout Shelter 2.8.0 Simplified Chinese localization mod tools"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
